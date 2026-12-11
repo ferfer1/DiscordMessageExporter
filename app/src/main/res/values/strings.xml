@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Discord Capture</string>
+    <string name="a11y_description">Reads the text of Discord messages on screen while you scroll and saves it as a text file in Downloads/DiscordCapture. Only reads the Discord app. Nothing leaves your phone.</string>
+</resources>
