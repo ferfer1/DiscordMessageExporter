@@ -2,6 +2,7 @@ package com.danyu.scrollcapture;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.accessibilityservice.AccessibilityService.GestureResultCallback;
 import android.content.ContentValues;
 import android.graphics.Color;
 import android.graphics.Path;
@@ -30,7 +31,6 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -47,9 +47,10 @@ public class CaptureService extends AccessibilityService {
         return pkg != null && pkg.toString().startsWith("com.discord");
     }
 
-    private static final long CAPTURE_DEBOUNCE_MS = 250;
-    private static final long AUTO_STEP_MS = 1800;
-    private static final int AUTO_GIVE_UP_AFTER = 8;
+    private static final long CAPTURE_DEBOUNCE_MS = 150;
+    /** Wait after each auto-scroll drag for Discord to draw (or load) messages. */
+    private static final long AUTO_SETTLE_MS = 450;
+    private static final int AUTO_GIVE_UP_AFTER = 12;
 
     static CaptureService instance;
 
@@ -60,6 +61,8 @@ public class CaptureService extends AccessibilityService {
     private boolean autoScrolling = false;
     private int autoNoProgress = 0;
     private int autoLastSize = 0;
+    private boolean reachedStart = false;
+    private String channelName = null;
 
     private WindowManager wm;
     private LinearLayout overlay;
@@ -100,10 +103,18 @@ public class CaptureService extends AccessibilityService {
 
     // ---------------------------------------------------------------- reading the screen
 
+    private static final String ID = "com.discord:id/";
+
     private void captureNow() {
         List<String> snap = readScreen();
         if (snap != null && !snap.isEmpty()) {
+            if (transcript.size() == 0 && channelName == null) channelName = findChannelName();
             transcript.merge(snap);
+            for (String r : snap) {
+                if (r.startsWith("O" + Render.SEP) && r.contains("This is the very beginning of")) {
+                    reachedStart = true;
+                }
+            }
         }
         updateStatus();
     }
@@ -122,8 +133,20 @@ public class CaptureService extends AccessibilityService {
         return null;
     }
 
-    /** The message list is taken to be the biggest scrollable thing on screen. */
+    /**
+     * Finds the chat's message list: the parent list of the rows that hold a
+     * message body (Discord id "accessories_view"). Falls back to the biggest
+     * scrollable list if no message is on screen.
+     */
     private AccessibilityNodeInfo findMessageList(AccessibilityNodeInfo root) {
+        List<AccessibilityNodeInfo> bodies = root.findAccessibilityNodeInfosByViewId(ID + "accessories_view");
+        if (bodies != null) {
+            for (AccessibilityNodeInfo body : bodies) {
+                AccessibilityNodeInfo row = body.getParent();
+                AccessibilityNodeInfo list = row == null ? null : row.getParent();
+                if (list != null && list.isScrollable()) return list;
+            }
+        }
         AccessibilityNodeInfo best = null;
         long bestArea = 0;
         List<AccessibilityNodeInfo> stack = new ArrayList<>();
@@ -146,80 +169,164 @@ public class CaptureService extends AccessibilityService {
         return best;
     }
 
-    /** Returns the message rows currently rendered, ordered top to bottom. */
+    private static boolean canScroll(AccessibilityNodeInfo n, AccessibilityNodeInfo.AccessibilityAction a) {
+        List<AccessibilityNodeInfo.AccessibilityAction> actions = n.getActionList();
+        return actions != null && actions.contains(a);
+    }
+
+    /** Returns the encoded message rows currently on screen, top to bottom. */
     private List<String> readScreen() {
         AccessibilityNodeInfo root = findDiscordRoot();
         if (root == null) return null;
-
-        List<String> out = new ArrayList<>();
         AccessibilityNodeInfo list = findMessageList(root);
+        if (list == null) return null;
 
-        if (list == null) {
-            // Fallback: every piece of text on screen becomes its own line.
-            List<String> pieces = new ArrayList<>();
-            collectPieces(root, pieces, 0);
-            out.addAll(pieces);
-            return out;
-        }
-
-        // Skip wrapper layers that have exactly one child.
-        AccessibilityNodeInfo parent = list;
-        for (int guard = 0; guard < 10 && parent.getChildCount() == 1; guard++) {
-            AccessibilityNodeInfo c = parent.getChild(0);
-            if (c == null || c.getChildCount() == 0) break;
-            parent = c;
-        }
+        Rect lb = new Rect();
+        list.getBoundsInScreen(lb);
+        boolean moreAbove = canScroll(list, AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
+        boolean moreBelow = canScroll(list, AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
 
         List<AccessibilityNodeInfo> kids = new ArrayList<>();
-        for (int i = 0; i < parent.getChildCount(); i++) {
-            AccessibilityNodeInfo c = parent.getChild(i);
-            if (c != null) kids.add(c);
+        List<Rect> boxes = new ArrayList<>();
+        for (int i = 0; i < list.getChildCount(); i++) {
+            AccessibilityNodeInfo c = list.getChild(i);
+            if (c == null) continue;
+            Rect r = new Rect();
+            c.getBoundsInScreen(r);
+            if (r.height() <= 0) continue;
+            boolean touchesTop = r.top <= lb.top;
+            boolean touchesBottom = r.bottom >= lb.bottom;
+            // A row cut off at the edge can be missing its name/time; it will be
+            // read whole after the next scroll. Rows taller than the screen are kept.
+            if (!(touchesTop && touchesBottom)) {
+                if (touchesTop && moreAbove) continue;
+                if (touchesBottom && moreBelow) continue;
+            }
+            int at = 0;
+            while (at < boxes.size() && boxes.get(at).top <= r.top) at++;
+            kids.add(at, c);
+            boxes.add(at, r);
         }
-        Collections.sort(kids, (a, z) -> {
-            Rect ra = new Rect(), rz = new Rect();
-            a.getBoundsInScreen(ra);
-            z.getBoundsInScreen(rz);
-            return Integer.compare(ra.top, rz.top);
-        });
 
+        List<String> out = new ArrayList<>();
         for (AccessibilityNodeInfo kid : kids) {
-            List<String> pieces = new ArrayList<>();
-            collectPieces(kid, pieces, 0);
-            if (!pieces.isEmpty()) out.add(String.join("\n", pieces));
+            String enc = encodeRow(kid);
+            if (enc != null) out.add(enc);
         }
         return out;
     }
 
-    /**
-     * Collects the text and descriptions in a subtree, in reading order,
-     * dropping pieces that are already contained in another piece
-     * (Discord often labels a whole row AND each part of it).
-     */
-    private void collectPieces(AccessibilityNodeInfo n, List<String> pieces, int depth) {
+    private static String textOf(AccessibilityNodeInfo n) {
+        if (n == null) return null;
+        CharSequence t = n.getText();
+        if (t == null || t.length() == 0) t = n.getContentDescription();
+        return t == null ? null : t.toString().trim();
+    }
+
+    private static String firstTextById(AccessibilityNodeInfo row, String id) {
+        List<AccessibilityNodeInfo> found = row.findAccessibilityNodeInfosByViewId(ID + id);
+        if (found == null) return null;
+        for (AccessibilityNodeInfo n : found) {
+            String t = textOf(n);
+            if (t != null && !t.isEmpty()) return t;
+        }
+        return null;
+    }
+
+    /** True for leftover views Discord has hidden by squashing them to zero height. */
+    private static boolean isGhost(AccessibilityNodeInfo n) {
+        Rect r = new Rect();
+        n.getBoundsInScreen(r);
+        return r.height() == 0 || r.width() == 0;
+    }
+
+    private String encodeRow(AccessibilityNodeInfo row) {
+        String author = firstTextById(row, "author_name");
+        String time = firstTextById(row, "timestamp");
+
+        String reply = "";
+        List<AccessibilityNodeInfo> previews = row.findAccessibilityNodeInfosByViewId(ID + "reply_preview_view");
+        if (previews != null) {
+            for (AccessibilityNodeInfo p : previews) {
+                if (isGhost(p)) continue; // stale preview left over from another message
+                String[] r = Render.parseReply(textOf(p));
+                if (r != null) reply = r[0] + "\n" + r[1];
+            }
+        }
+
+        List<AccessibilityNodeInfo> accs = row.findAccessibilityNodeInfosByViewId(ID + "accessories_view");
+        AccessibilityNodeInfo bodyNode = (accs != null && !accs.isEmpty()) ? accs.get(0) : null;
+
+        List<String> pieces = new ArrayList<>();
+        List<String> reactions = new ArrayList<>();
+        collectBody(bodyNode != null ? bodyNode : row, pieces, reactions, 0);
+        String body = Render.joinUnique(pieces, "\n");
+        String reacts = Render.joinUnique(reactions, ", ");
+
+        if (author != null) return Render.encode("H", author, time, reply, body, reacts);
+        if (bodyNode != null) return Render.encode("C", "", "", reply, body, reacts);
+
+        String text = Render.joinUnique(pieces, "\n");
+        if (text.isEmpty()) {
+            String own = Render.cleanPiece(textOf(row));
+            if (own == null) return null;
+            text = own;
+        }
+        if (Render.isDivider(text)) return Render.encode("D", text);
+        return Render.encode("O", text);
+    }
+
+    private static final String[] SKIP_IDS = {
+            "author_avatar", "author_avatar_decoration", "clan_tag_chiplet", "badge", "tag",
+            "add_reaction_image", "reaction_emoji", "reaction_count_switcher", "reply_preview_view",
+            "header", "author_name", "timestamp"};
+
+    private void collectBody(AccessibilityNodeInfo n, List<String> pieces, List<String> reactions, int depth) {
         if (n == null || depth > 40) return;
-        addPiece(pieces, n.getText());
-        addPiece(pieces, n.getContentDescription());
+        String id = n.getViewIdResourceName();
+        if (id != null && id.startsWith(ID)) {
+            String shortId = id.substring(ID.length());
+            for (String s : SKIP_IDS) if (s.equals(shortId)) return;
+        }
+        if (depth > 0 && isGhost(n)) return;
+
+        CharSequence desc = n.getContentDescription();
+        String reaction = Render.reaction(desc == null ? null : desc.toString());
+        if (reaction != null) {
+            reactions.add(reaction);
+            return;
+        }
+        if (depth > 0) {
+            String t = Render.cleanPiece(n.getText() == null ? null : n.getText().toString());
+            if (t != null) pieces.add(t);
+            String d = Render.cleanPiece(desc == null ? null : desc.toString());
+            if (d != null && (t == null || !t.contains(d))) pieces.add(d);
+        }
         for (int i = 0; i < n.getChildCount(); i++) {
-            collectPieces(n.getChild(i), pieces, depth + 1);
+            collectBody(n.getChild(i), pieces, reactions, depth + 1);
         }
     }
 
-    private static void addPiece(List<String> pieces, CharSequence cs) {
-        if (cs == null) return;
-        String s = cs.toString().trim();
-        if (s.isEmpty()) return;
-        for (int i = 0; i < pieces.size(); i++) {
-            String p = pieces.get(i);
-            if (p.contains(s)) return; // already have it
-            if (s.contains(p)) {       // new piece is a fuller version
-                pieces.set(i, s);
-                for (int j = pieces.size() - 1; j > i; j--) {
-                    if (s.contains(pieces.get(j))) pieces.remove(j);
-                }
-                return;
+    /** Name of the open chat, from the toolbar ("HisuiCai (channel)"). */
+    private String findChannelName() {
+        AccessibilityNodeInfo root = findDiscordRoot();
+        if (root == null) return null;
+        List<AccessibilityNodeInfo> stack = new ArrayList<>();
+        stack.add(root);
+        int visited = 0;
+        while (!stack.isEmpty() && visited++ < 3000) {
+            AccessibilityNodeInfo n = stack.remove(stack.size() - 1);
+            if (n == null) continue;
+            CharSequence d = n.getContentDescription();
+            if (d != null) {
+                String s = d.toString();
+                int i = s.indexOf(" (channel)");
+                if (i > 0 && n.getText() != null) return n.getText().toString().trim();
+                if (i > 0 && !s.contains(",")) return s.substring(0, i).trim();
             }
+            for (int k = 0; k < n.getChildCount(); k++) stack.add(n.getChild(k));
         }
-        pieces.add(s);
+        return null;
     }
 
     // ---------------------------------------------------------------- auto-scroll
@@ -229,21 +336,27 @@ public class CaptureService extends AccessibilityService {
         public void run() {
             if (!autoScrolling) return;
             captureNow();
+            if (reachedStart) {
+                stopAuto("Reached the start of the chat. Tap SAVE.");
+                return;
+            }
             int size = transcript.size();
             if (size == autoLastSize) autoNoProgress++;
             else autoNoProgress = 0;
             autoLastSize = size;
             if (autoNoProgress >= AUTO_GIVE_UP_AFTER) {
-                stopAuto("Auto-scroll stopped: no new messages. Probably the start of the chat.");
+                stopAuto("Auto-scroll stopped: no new messages are loading.");
                 return;
             }
-            swipeTowardOlder();
-            handler.postDelayed(this, AUTO_STEP_MS);
+            swipeTowardOlder(() -> handler.postDelayed(autoStep, AUTO_SETTLE_MS));
         }
     };
 
-    /** Drags a finger downward over the message list, which reveals older messages. */
-    private void swipeTowardOlder() {
+    /**
+     * Drags a finger down over the message list (revealing older messages), then
+     * holds still briefly before lifting so the list doesn't fling past messages.
+     */
+    private void swipeTowardOlder(Runnable done) {
         Rect b = new Rect();
         AccessibilityNodeInfo root = findDiscordRoot();
         AccessibilityNodeInfo list = root == null ? null : findMessageList(root);
@@ -254,7 +367,7 @@ public class CaptureService extends AccessibilityService {
             b.set(0, dm.heightPixels / 6, dm.widthPixels, dm.heightPixels * 5 / 6);
         }
         float x = b.exactCenterX();
-        float y1 = b.top + b.height() * 0.30f;
+        float y1 = b.top + b.height() * 0.20f;
         float y2 = b.top + b.height() * 0.75f;
 
         // Don't drag across our own floating panel: move to the wider free side.
@@ -269,13 +382,45 @@ public class CaptureService extends AccessibilityService {
                 x = rightSpace >= leftSpace ? (or + b.right) / 2f : (b.left + ol) / 2f;
             }
         }
-        Path p = new Path();
-        p.moveTo(x, y1);
-        p.lineTo(x, y2);
-        GestureDescription g = new GestureDescription.Builder()
-                .addStroke(new GestureDescription.StrokeDescription(p, 0, 700))
-                .build();
-        dispatchGesture(g, null, null);
+
+        final float fx = x, fy2 = y2;
+        Path drag = new Path();
+        drag.moveTo(x, y1);
+        drag.lineTo(x, y2);
+        final GestureDescription.StrokeDescription s1 =
+                new GestureDescription.StrokeDescription(drag, 0, 300, true);
+
+        final GestureResultCallback finish = new GestureResultCallback() {
+            @Override
+            public void onCompleted(GestureDescription g) {
+                done.run();
+            }
+
+            @Override
+            public void onCancelled(GestureDescription g) {
+                done.run();
+            }
+        };
+
+        boolean ok = dispatchGesture(new GestureDescription.Builder().addStroke(s1).build(),
+                new GestureResultCallback() {
+                    @Override
+                    public void onCompleted(GestureDescription g) {
+                        Path hold = new Path();
+                        hold.moveTo(fx, fy2);
+                        hold.lineTo(fx, fy2 + 1);
+                        GestureDescription.StrokeDescription s2 = s1.continueStroke(hold, 0, 180, false);
+                        boolean ok2 = dispatchGesture(
+                                new GestureDescription.Builder().addStroke(s2).build(), finish, null);
+                        if (!ok2) done.run();
+                    }
+
+                    @Override
+                    public void onCancelled(GestureDescription g) {
+                        done.run();
+                    }
+                }, null);
+        if (!ok) done.run();
     }
 
     private void startAuto() {
@@ -285,6 +430,7 @@ public class CaptureService extends AccessibilityService {
         }
         setRecording(true);
         autoScrolling = true;
+        reachedStart = false;
         autoNoProgress = 0;
         autoLastSize = transcript.size();
         handler.post(autoStep);
@@ -323,13 +469,15 @@ public class CaptureService extends AccessibilityService {
             toast("Nothing captured yet. Tap REC, then scroll in Discord.");
             return;
         }
-        String name = "discord_" + stamp() + ".txt";
-        String header = "Discord capture saved "
-                + new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date())
-                + " (" + transcript.size() + " messages, oldest first)\n"
-                + "========================================\n\n";
+        String who = channelName == null ? "" : channelName.replaceAll("[^\\p{L}\\p{N}]+", "_");
+        if (who.length() > 40) who = who.substring(0, 40);
+        String name = "discord_" + (who.isEmpty() ? "" : who + "_") + stamp() + ".txt";
+        String title = "Discord chat" + (channelName == null ? "" : " with " + channelName)
+                + " (captured " + new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date())
+                + ", " + transcript.size() + " rows, oldest first)\n"
+                + "========================================";
         try {
-            writeDownload(name, header + transcript.toText());
+            writeDownload(name, Render.render(transcript.snapshotRows(), title));
             toast("Saved Downloads/DiscordCapture/" + name);
         } catch (Exception e) {
             toast("Save failed: " + e.getMessage());
@@ -444,6 +592,8 @@ public class CaptureService extends AccessibilityService {
         clrBtn.setOnLongClickListener(v -> {
             stopAuto(null);
             transcript.clear();
+            channelName = null;
+            reachedStart = false;
             updateStatus();
             toast("Cleared.");
             return true;
